@@ -10,7 +10,23 @@ import triton
 import triton.language as tl
 
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
+from sglang.srt.utils import is_npu
 from sglang.srt.utils.common import calc_diff, get_bool_env_var
+
+_is_npu = is_npu()
+if _is_npu:
+    import torch_npu
+
+    from sglang.srt.hardware_backend.npu.batch_invariant_ops.npu_batch_invariant_ops import (
+        npu_add_rms_norm_batch_invariant,
+        npu_fused_infer_attention_score_batch_invariant,
+        npu_log_softmax_batch_invariant,
+        npu_matmul_batch_invariant,
+        npu_mean_batch_invariant,
+        npu_mm_batch_invariant,
+        npu_reduce_sum_batch_invariant,
+    )
+
 
 if ENABLE_JIT_DEEPGEMM:
     import deep_gemm
@@ -947,19 +963,38 @@ def enable_batch_invariant_mode(
 
     _batch_invariant_MODE = True
     _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
-    _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, "CUDA")
-    _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, "CUDA")
-    _batch_invariant_LIB.impl(
-        "aten::_log_softmax", _log_softmax_batch_invariant, "CUDA"
-    )
-    _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, "CUDA")
+    if not _is_npu:
+        _batch_invariant_LIB.impl("aten::mm", mm_batch_invariant, "CUDA")
+        _batch_invariant_LIB.impl("aten::addmm", addmm_batch_invariant, "CUDA")
+        _batch_invariant_LIB.impl(
+            "aten::_log_softmax", _log_softmax_batch_invariant, "CUDA"
+        )
+        _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, "CUDA")
 
-    if enable_bmm:
-        _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, "CUDA")
+        if enable_bmm:
+            _batch_invariant_LIB.impl("aten::bmm", bmm_batch_invariant, "CUDA")
 
-        # Also monkeypatch torch.bmm directly as a fallback
-        _original_torch_bmm = torch.bmm
-        torch.bmm = bmm_batch_invariant
+            # Also monkeypatch torch.bmm directly as a fallback
+            _original_torch_bmm = torch.bmm
+            torch.bmm = bmm_batch_invariant
+    else:
+        _batch_invariant_LIB.impl("aten::mm", npu_mm_batch_invariant, "NPU")
+        _batch_invariant_LIB.impl(
+            "aten::matmul",
+            npu_matmul_batch_invariant,
+            "NPU",
+        )
+        _batch_invariant_LIB.impl(
+            "aten::sum.dim", npu_reduce_sum_batch_invariant, "NPU"
+        )
+        _batch_invariant_LIB.impl("aten::mean.dim", npu_mean_batch_invariant, "NPU")
+        _batch_invariant_LIB.impl(
+            "aten::_log_softmax", npu_log_softmax_batch_invariant, "NPU"
+        )
+        torch.ops.npu.npu_fused_infer_attention_score = (
+            npu_fused_infer_attention_score_batch_invariant
+        )
+        torch_npu.npu_add_rms_norm = npu_add_rms_norm_batch_invariant
 
 
 def disable_batch_invariant_mode():
