@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.distributed import get_tp_group
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     get_attention_tp_group,
     is_dp_attention_enabled,
@@ -41,6 +42,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_musa = is_musa()
+
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tp_worker import TpModelWorker
@@ -93,7 +95,11 @@ class EagleDraftInputV2Mixin:
 
         bs = batch.batch_size()
 
-        # Now seq_lens is correct
+        skip_cpu_sync = envs.SGLANG_SPEC_V2_NO_VERIFY_SYNC.get()
+
+        # Always ensure schedule_stream is ordered after the prior iter's
+        # verify: under skip_cpu_sync this is a stream wait_event (no CPU
+        # block), otherwise a full host synchronize.
         batch.maybe_wait_verify_done()
 
         # Accumulate penalty
@@ -133,14 +139,18 @@ class EagleDraftInputV2Mixin:
             # Pre-claim bonus slot here (like normal decode); resolve subtracts 1.
             r.kv_committed_len += 1
 
-        cur_kv_lens_cpu = torch.tensor(cur_kv_lens, dtype=torch.int32, device="cpu")
-        nxt_kv_lens_cpu = torch.tensor(nxt_kv_lens, dtype=torch.int32, device="cpu")
+        cur_kv_lens_cpu = torch.tensor(
+            cur_kv_lens, dtype=torch.int32, device="cpu", pin_memory=True
+        )
+        nxt_kv_lens_cpu = torch.tensor(
+            nxt_kv_lens, dtype=torch.int32, device="cpu", pin_memory=True
+        )
 
         if page_size == 1:
             out_cache_loc = alloc_token_slots(batch.tree_cache, num_needed_tokens)
         else:
-            cur_kv_lens = cur_kv_lens_cpu.to(device=batch.device)
-            nxt_kv_lens = nxt_kv_lens_cpu.to(device=batch.device)
+            cur_kv_lens = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+            nxt_kv_lens = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
             last_loc = get_last_loc(
                 batch.req_to_token_pool.req_to_token,
                 batch.req_pool_indices,
@@ -159,15 +169,18 @@ class EagleDraftInputV2Mixin:
         assign_req_to_token_pool_func(
             batch.req_pool_indices,
             batch.req_to_token_pool.req_to_token,
-            cur_kv_lens_cpu.to(device=batch.device),
-            nxt_kv_lens_cpu.to(device=batch.device),
+            cur_kv_lens_cpu.to(device=batch.device, non_blocking=True),
+            nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True),
             out_cache_loc,
             bs,
         )
 
-        # FIXME(lsyin): make this sync optional
-        batch.seq_lens_cpu = batch.seq_lens.cpu()
-        batch.seq_lens_sum = batch.seq_lens_cpu.sum().item()
+        if skip_cpu_sync:
+            batch.seq_lens_cpu = None
+            batch.seq_lens_sum = None
+        else:
+            batch.seq_lens_cpu = batch.seq_lens.cpu()
+            batch.seq_lens_sum = batch.seq_lens_cpu.sum().item()
 
     def prepare_for_v2_draft(
         self: EagleDraftInput,
@@ -215,16 +228,27 @@ class EagleDraftInputV2Mixin:
         draft_model_runner: Any,
         cuda_graph_runner: Any,
     ):
-        seq_lens_cpu_ = batch.seq_lens_cpu
-        extend_num_tokens = len(batch.seq_lens) * num_draft_tokens
+        bs = len(batch.seq_lens)
+        extend_num_tokens = bs * num_draft_tokens
+        gpu_only = batch.seq_lens_cpu is None
 
         batch.spec_info = self
         batch.input_ids = predict
-        batch.seq_lens = batch.seq_lens + num_draft_tokens
-        batch.seq_lens_cpu = batch.seq_lens_cpu + num_draft_tokens
-        batch.seq_lens_sum += extend_num_tokens
-        batch.extend_seq_lens = [num_draft_tokens for _ in range(len(batch.seq_lens))]
-        batch.extend_prefix_lens = seq_lens_cpu_.tolist()
+        if gpu_only:
+            extend_prefix_lens = batch.seq_lens.to(torch.int32)
+            batch.seq_lens = batch.seq_lens + num_draft_tokens
+            batch.extend_seq_lens = torch.full(
+                (bs,), num_draft_tokens, dtype=torch.int32, device=batch.seq_lens.device
+            )
+            batch.extend_prefix_lens = extend_prefix_lens
+        else:
+            seq_lens_cpu_ = batch.seq_lens_cpu
+            batch.seq_lens = batch.seq_lens + num_draft_tokens
+            batch.seq_lens_cpu = batch.seq_lens_cpu + num_draft_tokens
+            batch.extend_seq_lens = [num_draft_tokens for _ in range(bs)]
+            batch.extend_prefix_lens = seq_lens_cpu_.tolist()
+        if batch.seq_lens_sum is not None:
+            batch.seq_lens_sum += extend_num_tokens
         batch.extend_num_tokens = extend_num_tokens
         batch.capture_hidden_mode = CaptureHiddenMode.FULL
         batch.forward_mode = (
