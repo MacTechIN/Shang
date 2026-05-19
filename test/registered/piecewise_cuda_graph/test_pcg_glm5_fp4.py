@@ -11,8 +11,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=900, suite="stage-c-test-4-gpu-b200")
-
+register_cuda_ci(est_time=900, stage="base-c", runner_config="4-gpu-b200")
 GLM5_FP4_MODEL = "nvidia/GLM-5-NVFP4"
 
 
@@ -57,9 +56,11 @@ class TestPCGGlm5Fp4(CustomTestCase):
             base_url=self.base_url,
             model=self.model,
             eval_name="gsm8k",
-            num_examples=200,
-            num_threads=200,
-            max_tokens=65536,
+            api="completion",
+            max_tokens=2048,
+            num_examples=1319,
+            num_threads=1319,
+            num_shots=8,
         )
         metrics = run_eval(args)
         print(f"{metrics=}")
