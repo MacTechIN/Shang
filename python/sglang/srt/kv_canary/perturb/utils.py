@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+import torch
+
+from sglang.jit_kernel.kv_canary.verify import RealKvSource
+from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup, PoolKind
+from sglang.srt.kv_canary.perturb.config import PerturbConfig
+from sglang.srt.kv_canary.runner.pump import PumpAndAllreduce
+
+logger = logging.getLogger(__name__)
+
+
+class WarmupGate:
+    """Per-hook warmup window check + once-per-lifetime disable/enable log emission.
+
+    Shared across the three perturb-point hooks so warmup state is decided in one place
+    rather than duplicated per hook.
+    """
+
+    def __init__(
+        self,
+        *,
+        config: PerturbConfig,
+        pump_and_allreduce: PumpAndAllreduce,
+    ) -> None:
+        self._config = config
+        self._pump_and_allreduce = pump_and_allreduce
+        self._warmup_disable_logged: bool = False
+        self._warmup_enable_logged: bool = False
+
+    def is_in_warmup(self) -> bool:
+        step = self._pump_and_allreduce.step_counter
+        warmup_steps = self._config.warmup_steps
+        if step < warmup_steps:
+            if not self._warmup_disable_logged:
+                logger.info(
+                    "kv_canary perturb: disabled during warmup window "
+                    "(first %d forward steps)",
+                    warmup_steps,
+                )
+                self._warmup_disable_logged = True
+            return True
+        if not self._warmup_enable_logged:
+            logger.info(
+                "kv_canary perturb: enabled after warmup window at step=%d", step
+            )
+            self._warmup_enable_logged = True
+        return False
+
+
+def pick_target_group(
+    *,
+    buffer_groups: tuple[CanaryBufferGroup, ...],
+    target_kind: str,
+) -> Optional[CanaryBufferGroup]:
+    """Filter buffer_groups by target_kind ('full' / 'swa' exact, 'any' random) restricted to
+    groups with non-empty real_kv_sources_k. Returns None if no group matches."""
+    eligible = [group for group in buffer_groups if group.real_kv_sources_k]
+    if not eligible:
+        return None
+    if target_kind == "any":
+        pick = int(torch.randint(0, len(eligible), (1,)).item())
+        return eligible[pick]
+    want = PoolKind.FULL if target_kind == "full" else PoolKind.SWA
+    filtered = [group for group in eligible if group.kind == want]
+    if not filtered:
+        return None
+    pick = int(torch.randint(0, len(filtered), (1,)).item())
+    return filtered[pick]
+
+
+def flip_first_byte_in_source(
+    *,
+    group: CanaryBufferGroup,
+    source: RealKvSource,
+    slot_idx: int,
+) -> Optional[tuple[int, int, int]]:
+    """XOR 0xFF on byte_offset=0 of slot_idx in source.tensor.
+
+    For SWA groups, slot_idx is translated through group.swa_index_lut before computing
+    (row, col). Returns (row, col, original_byte) for logging, or None if the slot is
+    out-of-range / source is degenerate.
+    """
+    if source.num_bytes_per_token <= 0 or source.read_bytes <= 0:
+        return None
+
+    physical_slot = slot_idx
+    if group.kind == PoolKind.SWA and group.swa_index_lut is not None:
+        lut = group.swa_index_lut
+        if slot_idx < 0 or slot_idx >= int(lut.shape[0]):
+            return None
+        physical_slot = int(lut[slot_idx].detach().to("cpu").item())
+        if physical_slot < 0:
+            return None
+
+    page_size = max(1, source.page_size)
+    row = physical_slot // page_size
+    col = (physical_slot % page_size) * source.num_bytes_per_token
+    if row < 0 or row >= int(source.tensor.shape[0]):
+        return None
+    if col < 0 or col >= int(source.tensor.shape[1]):
+        return None
+
+    flat = source.tensor
+    original_byte = int(flat[row, col].item())
+    flat[row, col] = original_byte ^ 0xFF
+    return row, col, original_byte
