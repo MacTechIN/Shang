@@ -4,7 +4,17 @@
 Provides set_kv_pools() / get_token_to_kv_pool() / get_req_to_token_pool()
 as module-level globals, following the same pattern as get_global_server_args().
 
-Call set_kv_pools() once in ModelRunner.__init__ after init_memory_pool().
+Caller contract:
+- Call set_kv_pools() in ModelRunner.__init__ after init_memory_pool().
+- For temporary pool swaps (e.g. frozen-KV MTP), use set_kv_pools() as an
+  explicit save/restore around the affected forward call.
+
+Limitation: the global holds exactly one pool at a time. Code that calls
+get_token_to_kv_pool() must only run under the runner whose pools are
+currently active. Callers that intentionally run a runner with a different
+pool (e.g. frozen_kv_mtp_worker.target_kv_pool_view) must manage the global
+explicitly and must not interpose another set_kv_pools() inside the guarded
+region (such as in _forward_raw) that would undo the swap.
 """
 
 from __future__ import annotations
